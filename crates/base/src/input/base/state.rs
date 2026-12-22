@@ -414,6 +414,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) masked: bool,
     pub(super) clean_on_escape: bool,
     pub(super) submit_on_enter: bool,
+    /// What `Enter` and paste write, see [`Self::set_line_break`].
+    pub(super) line_break: Option<&'static str>,
     pub(super) show_whitespaces: bool,
     /// This flag tells the renderer to prefer the end of the current visual line.
     pub(crate) cursor_line_end_affinity: bool,
@@ -771,6 +773,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             masked: false,
             clean_on_escape: false,
             submit_on_enter: false,
+            line_break: None,
             show_whitespaces: false,
             loading: false,
             pattern: None,
@@ -1187,6 +1190,15 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn set_submit_on_enter(&mut self, submit: bool, cx: &mut Context<Self>) {
         self.submit_on_enter = submit;
         cx.notify();
+    }
+
+    /// Set the line break that `Enter` and paste write, e.g. `"\r\n"` for a
+    /// document that has CRLF line endings. The text is not changed until then.
+    ///
+    /// Default is `None`: `Enter` writes `"\n"` and paste keeps the line breaks
+    /// of the clipboard.
+    pub fn set_line_break(&mut self, line_break: Option<&'static str>) {
+        self.line_break = line_break;
     }
 
     /// Set whether to show whitespace characters.
@@ -1990,6 +2002,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         // PressEnter without inserting a newline. `Shift+Enter` still inserts
         // a newline.
         let insert_newline = self.is_multi_line() && (!self.submit_on_enter || action.shift);
+        let line_break = self.line_break.unwrap_or("\n");
 
         if insert_newline {
             if !self.selections.is_single() {
@@ -2003,7 +2016,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                     } else {
                         String::new()
                     };
-                    edits.push((sel.start..sel.end, format!("\n{}", indent)));
+                    edits.push((sel.start..sel.end, format!("{line_break}{indent}")));
                 }
                 edits.sort_by_key(|(range, _)| range.start);
                 self.replace_text_in_ranges(&edits, window, cx);
@@ -2052,9 +2065,10 @@ impl<M: InputModeKind> InputBaseState<M> {
                                         }
                                     }
                                 }
-                                let new_line_text = format!("\n{inner}\n{indent}");
+                                let new_line_text =
+                                    format!("{line_break}{inner}{line_break}{indent}");
                                 self.replace_text_in_range_silent(None, &new_line_text, window, cx);
-                                self.set_cursor_to(off + 1 + inner.len());
+                                self.set_cursor_to(off + line_break.len() + inner.len());
                                 self.update_preferred_column();
                                 let cursors = self.selections.iter().copied().collect::<Vec<_>>();
                                 self.undo_manager
@@ -2074,7 +2088,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                     };
 
                     // Add newline and indent
-                    let new_line_text = format!("\n{}", indent);
+                    let new_line_text = format!("{line_break}{indent}");
                     self.replace_text_in_range_silent(None, &new_line_text, window, cx);
                     self.pause_blink_cursor(cx);
                 }
@@ -2790,6 +2804,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.selections.is_single() {
             self.selections.merge_overlapping();
         }
+        if self.line_break.is_some() {
+            new_text = new_text.replace("\r\n", "\n");
+        }
         let lines: Vec<String> = new_text.split('\n').map(|s| s.to_string()).collect();
         let count = self.selections.len();
         if count > 1 && lines.len() == count {
@@ -2802,6 +2819,9 @@ impl<M: InputModeKind> InputBaseState<M> {
                 .collect();
             self.replace_text_in_ranges(&edits, window, cx);
         } else {
+            if let Some(line_break) = self.line_break {
+                new_text = new_text.replace('\n', line_break);
+            }
             self.replace_text_in_range_silent(None, &new_text, window, cx);
         }
         self.scroll_to(self.cursor(), None, cx);
@@ -9972,6 +9992,71 @@ mod tests {
             });
         });
         assert_cursors(&mut cx, &view.input, "{\n  x|\n}");
+    }
+
+    #[gpui::test]
+    fn test_enter_and_paste_write_the_line_break_of_the_document(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let enter = Enter {
+            secondary: false,
+            shift: false,
+        };
+        // `assert_cursors` reads every line break as `\n`.
+        let assert_exact = |cx: &VisualTestContext, before: &str, after: String| {
+            let marked = view.input.read_with(cx, |state, _| {
+                let mut text = state.text.to_string();
+                let mut cursors: Vec<_> =
+                    state.selections.iter().map(|s| s.cursor_offset()).collect();
+                cursors.sort();
+                for cursor in cursors.into_iter().rev() {
+                    text.insert(cursor, '|');
+                }
+                text
+            });
+            assert_eq!(marked, after + "\n", "{before:?}");
+        };
+        for (line_break, pasted, lone) in [
+            (None, "1\r\n2|", "1\r|"),
+            (Some("\n"), "1\n2|", "1|"),
+            (Some("\r\n"), "1\r\n2|", "1|"),
+        ] {
+            let own = line_break.unwrap_or("\n");
+            cx.update(|_, cx| {
+                view.input
+                    .update(cx, |state, _| state.set_line_break(line_break));
+            });
+            for (before, after) in [
+                ("one|", format!("one{own}|")),
+                ("  one|", format!("  one{own}  |")),
+                ("{|}", format!("{{{own}  |{own}}}")),
+                // Every cursor keeps the indent of its own line.
+                ("  a|\nb|", format!("  a{own}  |\nb{own}|")),
+            ] {
+                setup_cursors(&mut cx, &view.input, before);
+                cx.update(|window, cx| {
+                    view.input
+                        .update(cx, |state, cx| state.enter(&enter, window, cx));
+                });
+                assert_exact(&cx, before, after);
+            }
+            for (before, after) in [
+                ("a|", format!("a{pasted}")),
+                // One line for each cursor, and all of them when that is not possible.
+                ("a|b|", format!("a{lone}b2|")),
+                ("a|b|c|", format!("a{pasted}b{pasted}c{pasted}")),
+            ] {
+                setup_cursors(&mut cx, &view.input, before);
+                cx.write_to_clipboard(ClipboardItem::new_string("1\r\n2".into()));
+                cx.update(|window, cx| {
+                    view.input
+                        .update(cx, |state, cx| state.paste(&Paste, window, cx));
+                });
+                cx.run_until_parked();
+                assert_exact(&cx, before, after);
+            }
+        }
     }
 
     #[gpui::test]
