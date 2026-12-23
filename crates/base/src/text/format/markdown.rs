@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 
 use gpui::SharedString;
 use markdown::{
@@ -18,14 +23,35 @@ use crate::text::{
 
 /// Parse Markdown into a tree of nodes.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
-    let options = cx.markdown_extensions.parse_options();
-    let mut root =
-        markdown::to_mdast(source, &options).map_err(|e| SharedString::from(e.to_string()))?;
+    let mut options = cx.markdown_extensions.parse_options();
+    options.constructs.frontmatter &= cx.offset == 0 && has_frontmatter(source);
+    let mut root = to_mdast(source, &options)?;
     let mut prose = options;
     prose.constructs.math_text = false;
     prose.constructs.math_flow = false;
     flatten_unclaimed_math(&mut root, source, &prose, cx);
     Ok(ast_to_document(source, root, cx))
+}
+
+/// Whether `source` opens with a fence that is closed. Without this check the
+/// parser reads no lists or quotes under a `---` that only looks like one, and
+/// it can panic there. Text that is appended to a document never has any.
+fn has_frontmatter(source: &str) -> bool {
+    let mut lines = source.lines().map(str::trim_end);
+    match lines.next() {
+        Some(fence @ ("---" | "+++")) => lines.any(|line| line == fence),
+        _ => false,
+    }
+}
+
+/// `markdown::to_mdast`, but a text the parser panics on is an error. A
+/// document is parsed in the background, where a panic can end the app.
+fn to_mdast(source: &str, options: &ParseOptions) -> Result<Node, SharedString> {
+    let parsed = catch_unwind(AssertUnwindSafe(|| markdown::to_mdast(source, options)));
+    match parsed {
+        Ok(parsed) => parsed.map_err(|error| error.to_string().into()),
+        Err(_) => Err("the Markdown parser cannot read this text".into()),
+    }
 }
 
 /// Math parsing is on by default, so prose that merely contains two dollar
@@ -75,7 +101,7 @@ fn reparse_as_prose(node: &Node, source: &str, options: &ParseOptions) -> Option
     if !may_hold_inline_markup(literal) {
         return None;
     }
-    let Ok(Node::Root(mut root)) = markdown::to_mdast(literal, options) else {
+    let Ok(Node::Root(mut root)) = to_mdast(literal, options) else {
         return None;
     };
     let [Node::Paragraph(paragraph)] = root.children.as_mut_slice() else {
@@ -2096,6 +2122,41 @@ mod tests {
         };
         assert_eq!(*level, 2);
         assert_eq!(children.text(), "Some text");
+    }
+
+    /// A list or a quote under a `---` that is never closed is what it looks
+    /// like, also while its last line is being written.
+    #[test]
+    fn unclosed_frontmatter_is_a_thematic_break() {
+        for source in [
+            "---\n\n- item",
+            "---\n\n- item\n",
+            "---\n\n> quote",
+            "+++\n\n- ",
+        ] {
+            let mut cx = NodeContext {
+                markdown_extensions: MarkdownExtensions::default().frontmatter().into(),
+                ..NodeContext::default()
+            };
+            let document = parse(source, &mut cx).unwrap();
+            assert!(
+                matches!(
+                    document.blocks.last(),
+                    Some(BlockNode::List { .. } | BlockNode::Blockquote { .. })
+                ),
+                "source: {source:?}: {:?}",
+                document.blocks
+            );
+        }
+    }
+
+    /// There are texts the parser panics on. A document is parsed in the
+    /// background, where that would end the app.
+    #[test]
+    fn a_text_the_parser_panics_on_is_an_error() {
+        let mut cx = NodeContext::default();
+        assert!(parse("[a]: /b\n---\nText\n---", &mut cx).is_err());
+        assert!(parse("Text", &mut cx).is_ok());
     }
 
     #[test]
