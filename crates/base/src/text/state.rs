@@ -2537,6 +2537,32 @@ mod tests {
         assert_eq!(parsed_blocks(&streamed, cx), parsed_blocks(&parsed, cx));
     }
 
+    /// Appended text is parsed from the last block on. A `---` there is no
+    /// frontmatter, whatever comes after it.
+    #[gpui::test]
+    fn set_text_extending_a_thematic_break_reads_no_frontmatter(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let view = |text: &str, cx: &mut TestAppContext| {
+            let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown("", cx)));
+            state.update(cx, |state, cx| {
+                let extensions = MarkdownExtensions::default().frontmatter();
+                state.set_markdown_extensions(Arc::new(extensions), cx);
+                state.set_text(text, cx);
+            });
+            cx.run_until_parked();
+            state
+        };
+        let start = "---\ntitle: x\n---\n\nIntro\n\n---";
+        let streamed = view(start, cx);
+        for more in ["\n\n- ", "\n\n- one", "\n\n- one\n\n---\n"] {
+            let text = format!("{start}{more}");
+            streamed.update(cx, |state, cx| state.set_text(&text, cx));
+            cx.run_until_parked();
+            let whole = view(&text, cx);
+            assert_eq!(parsed_blocks(&streamed, cx), parsed_blocks(&whole, cx));
+        }
+    }
+
     #[gpui::test]
     fn streaming_footnotes_matches_a_full_parse(cx: &mut TestAppContext) {
         cx.update(crate::init);

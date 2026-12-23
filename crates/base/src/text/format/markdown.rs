@@ -82,7 +82,8 @@ fn plain_text_root(source: &str) -> Node {
 
 /// Parse Markdown into a tree of nodes.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
-    let options = cx.markdown_extensions.parse_options();
+    let mut options = cx.markdown_extensions.parse_options();
+    options.constructs.frontmatter &= cx.offset == 0 && has_frontmatter(source);
     let mut root = match to_mdast(source, &options) {
         Some(result) => result?,
         None => return Ok(ast_to_document(source, plain_text_root(source), cx)),
@@ -92,6 +93,17 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
     prose.constructs.math_flow = false;
     flatten_unclaimed_math(&mut root, source, &prose, cx);
     Ok(ast_to_document(source, root, cx))
+}
+
+/// Whether `source` opens with a fence that is closed. Without this check the
+/// parser reads no lists or quotes under a `---` that only looks like one, and
+/// it can panic there. Text that is appended to a document never has any.
+fn has_frontmatter(source: &str) -> bool {
+    let mut lines = source.lines().map(str::trim_end);
+    match lines.next() {
+        Some(fence @ ("---" | "+++")) => lines.any(|line| line == fence),
+        _ => false,
+    }
 }
 
 /// Math parsing is on by default, so prose that merely contains two dollar
@@ -3400,6 +3412,32 @@ mod tests {
         };
         assert_eq!(*level, 2);
         assert_eq!(children.text(), "Some text");
+    }
+
+    /// A list or a quote under a `---` that is never closed is what it looks
+    /// like, also while its last line is being written.
+    #[test]
+    fn unclosed_frontmatter_is_a_thematic_break() {
+        for source in [
+            "---\n\n- item",
+            "---\n\n- item\n",
+            "---\n\n> quote",
+            "+++\n\n- ",
+        ] {
+            let mut cx = NodeContext {
+                markdown_extensions: MarkdownExtensions::default().frontmatter().into(),
+                ..NodeContext::default()
+            };
+            let document = parse(source, &mut cx).unwrap();
+            assert!(
+                matches!(
+                    document.blocks.last(),
+                    Some(BlockNode::List { .. } | BlockNode::Blockquote { .. })
+                ),
+                "source: {source:?}: {:?}",
+                document.blocks
+            );
+        }
     }
 
     #[test]
