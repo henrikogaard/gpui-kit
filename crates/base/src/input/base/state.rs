@@ -2937,6 +2937,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         for (offset, anchor, line_end_affinity) in sources {
             let anchor = anchor.or_else(|| self.preferred_column_for(offset));
             let (target, _) = self.vertical_target(offset, anchor, line_end_affinity, move_lines);
+            let target = self.cursor_boundary(target, Bias::Left);
             if target == offset || offsets.contains(&target) {
                 continue;
             }
@@ -3014,8 +3015,8 @@ impl<M: InputModeKind> InputBaseState<M> {
                 .display_row_column_to_offset(row, start_col);
             let sel_end = self.display_map.display_row_column_to_offset(row, end_col);
             let id = self.selections.generate_id();
-            let sel_start = self.text.clip_offset(sel_start, Bias::Left);
-            let sel_end = self.text.clip_offset(sel_end, Bias::Left);
+            let sel_start = self.cursor_boundary(sel_start, Bias::Left);
+            let sel_end = self.cursor_boundary(sel_end, Bias::Left);
             new_selections.push(CursorSelection::new(id, sel_start, sel_end));
         }
 
@@ -15300,6 +15301,55 @@ mod tests {
                 assert_exact(&cx, before, after);
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_added_cursors_stay_before_a_crlf_line_break(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        // The rows below are shorter than the first, one of them is empty.
+        let text = "a long line\r\nab\r\n\r\ncd\r\n";
+        let typed = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                view.input.update(cx, |state, cx| {
+                    state.replace_text_in_range(None, "X", window, cx);
+                    state.value().to_string()
+                })
+            })
+        };
+
+        // `setup_cursors` writes every line break as `\n`.
+        let load = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                view.input
+                    .update(cx, |state, cx| state.set_value(text, window, cx));
+            });
+            cx.run_until_parked();
+        };
+
+        load(&mut cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_selected_range(11..11, cx);
+                for _ in 0..3 {
+                    state.add_cursor_below(&AddCursorBelow, window, cx);
+                }
+            });
+        });
+        assert_eq!(typed(&mut cx), "a long lineX\r\nabX\r\nX\r\ncdX\r\n");
+
+        load(&mut cx);
+        cx.update(|_, cx| {
+            view.input.update(cx, |state, cx| {
+                state.build_columnar_selection(
+                    ColumnarPoint::new(1, 0),
+                    ColumnarPoint::new(19, 20),
+                    cx,
+                );
+            })
+        });
+        assert_eq!(typed(&mut cx), "aX\r\naX\r\nX\r\ncX\r\n");
     }
 
     #[gpui::test]
