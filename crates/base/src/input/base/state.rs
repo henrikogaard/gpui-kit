@@ -2964,6 +2964,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
+        let offset = self.cursor_boundary(offset, Bias::Left);
         for sel in self.selections.iter() {
             if sel.contains(offset) {
                 return;
@@ -15338,6 +15339,18 @@ mod tests {
             });
         });
         assert_eq!(typed(&mut cx), "a long lineX\r\nabX\r\nX\r\ncdX\r\n");
+
+        // A click past the end of a row is after the `\r`.
+        load(&mut cx);
+        cx.update(|_, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_selected_range(0..0, cx);
+                for offset in [16, 18, 18] {
+                    state.add_cursor_at(offset, cx);
+                }
+            });
+        });
+        assert_eq!(typed(&mut cx), "Xa long line\r\nabX\r\nX\r\ncd\r\n");
 
         load(&mut cx);
         cx.update(|_, cx| {
