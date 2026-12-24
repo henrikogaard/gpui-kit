@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap},
     ops::Range,
     sync::Arc,
@@ -1484,27 +1485,36 @@ fn footnote_reference_fragment(number: usize, nth: usize) -> String {
 }
 
 /// Takes every footnote definition out of `node`, in document order, wherever
-/// it is written: GFM draws them at the end, and only those referenced.
-fn take_footnote_definitions(node: &mut Node, definitions: &mut Vec<mdast::FootnoteDefinition>) {
+/// it is written: GFM draws them at the end, and only those referenced. One
+/// that is `kept` stays where it is.
+fn take_footnote_definitions(
+    node: &mut Node,
+    kept: &dyn Fn(&Node) -> bool,
+    definitions: &mut Vec<mdast::FootnoteDefinition>,
+) {
     let Some(children) = node.children_mut() else {
         return;
     };
     let mut ix = 0;
     while ix < children.len() {
         if matches!(children[ix], Node::FootnoteDefinition(_)) {
+            if kept(&children[ix]) {
+                ix += 1;
+                continue;
+            }
             let Node::FootnoteDefinition(mut definition) = children.remove(ix) else {
                 unreachable!();
             };
             // A definition nested in another one is still its own footnote.
             let mut nested = Vec::new();
             for child in &mut definition.children {
-                take_footnote_definitions(child, &mut nested);
+                take_footnote_definitions(child, kept, &mut nested);
             }
             definitions.push(definition);
             definitions.append(&mut nested);
             continue;
         }
-        take_footnote_definitions(&mut children[ix], definitions);
+        take_footnote_definitions(&mut children[ix], kept, definitions);
         ix += 1;
     }
 }
@@ -1652,8 +1662,16 @@ fn ast_to_document(source: &str, mut root: mdast::Node, cx: &mut NodeContext) ->
         cx.add_ref(identifier.into(), definition);
     }
     let mut footnote_definitions = Vec::new();
-    take_footnote_definitions(&mut root, &mut footnote_definitions);
-    let defines_footnotes = !footnote_definitions.is_empty();
+    // A block plugin that draws a definition does so where it is written.
+    let parse_cx = MarkdownParseContext::new(source, cx.offset);
+    let any_drawn = Cell::new(false);
+    let drawn = |node: &Node| {
+        let custom = cx.markdown_extensions.parse_block(node, &parse_cx);
+        any_drawn.set(any_drawn.get() || custom.is_some());
+        custom.is_some()
+    };
+    take_footnote_definitions(&mut root, &drawn, &mut footnote_definitions);
+    let defines_footnotes = any_drawn.get() || !footnote_definitions.is_empty();
     cx.footnotes = Footnotes::new(footnote_definitions);
 
     let root = match root {
@@ -3950,6 +3968,24 @@ mod tests {
             document.text(),
             "Quoted1 and listed2.\nitem\nIn a quote. ↩\nIn a list. ↩\n"
         );
+    }
+
+    #[test]
+    fn a_footnote_that_a_block_plugin_draws_stays_where_it_is_written() {
+        let extensions = MarkdownExtensions::default().block_parser(|node, _| match node {
+            Node::FootnoteDefinition(note) if note.identifier != "end" => {
+                Some(MarkdownNode::new("note", ()).text(note.identifier.clone()))
+            }
+            _ => None,
+        });
+        let mut cx = NodeContext {
+            markdown_extensions: extensions.into(),
+            ..NodeContext::default()
+        };
+        let source = "Text[^end].\n\n[^a]: A.\n\n> [^b]: B.\n\n[^end]: Last.\n\nMore.";
+        let document = parse(source, &mut cx).unwrap();
+        assert_eq!(document.text(), "Text1.\na\nb\n\nMore.\nLast. ↩\n");
+        assert!(parse("[^a]: A.", &mut cx).unwrap().parses_whole());
     }
 
     #[test]
