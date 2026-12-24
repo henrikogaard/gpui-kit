@@ -83,6 +83,10 @@ pub struct LanguageConfig {
     /// Automatic insertion is allowed before these characters, whitespace, or EOF.
     pub auto_close_before: SharedString,
     pub indentation_rules: Option<IndentationRules>,
+    /// Whether Enter takes the next line's indentation when that is deeper than
+    /// the current line's. Turn it off where indentation has a meaning of its
+    /// own, as in Markdown and YAML.
+    pub follow_next_line_indent: bool,
 }
 
 impl Default for LanguageConfig {
@@ -112,6 +116,7 @@ impl Default for LanguageConfig {
             auto_closing_pairs: Some(pairs),
             auto_close_before: ";:.,=}])>".into(),
             indentation_rules: None,
+            follow_next_line_indent: true,
         }
     }
 }
@@ -131,6 +136,10 @@ impl LanguageConfig {
     }
     pub fn indentation_rules(mut self, rules: IndentationRules) -> Self {
         self.indentation_rules = Some(rules);
+        self
+    }
+    pub fn follow_next_line_indent(mut self, follow: bool) -> Self {
+        self.follow_next_line_indent = follow;
         self
     }
 

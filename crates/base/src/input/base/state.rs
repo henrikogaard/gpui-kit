@@ -2259,15 +2259,19 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
             tab.indent_count(&self.text.slice(start..start + indent.len()))
         };
-        if indent_width(next_line_start_pos, &next_indent)
-            > indent_width(current_line_start_pos, &current_indent)
+        let rules = self.mode.language_config();
+        if rules
+            .as_ref()
+            .is_none_or(|rules| rules.follow_next_line_indent)
+            && indent_width(next_line_start_pos, &next_indent)
+                > indent_width(current_line_start_pos, &current_indent)
         {
             return next_indent;
         }
 
         // Smart indent: one extra level after lines ending with a trigger.
         // Skipped inside strings and comments: the trigger is literal text.
-        if let Some(rules) = self.mode.language_config() {
+        if let Some(rules) = rules {
             if self.mode.is_smart_indent()
                 && M::editing_syntax_context(self, offset) == crate::input::SyntaxContext::Code
             {
@@ -16529,6 +16533,32 @@ mod tests {
             });
         });
         assert_cursors(&mut cx, &view.input, "  foo\n      |\n      bar");
+    }
+
+    #[gpui::test]
+    fn enter_leaves_the_next_line_out_where_the_language_does(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|_, cx| {
+            let config = LanguageConfig::default().follow_next_line_indent(false);
+            crate::input::set_language_config("sql", config, cx);
+        });
+        for (before, after) in [
+            ("a: 1|b:\n  - c", "a: 1\n|b:\n  - c"),
+            ("  foo|\n      bar", "  foo\n  |\n      bar"),
+        ] {
+            setup_cursors(&mut cx, &view.input, before);
+            cx.update(|window, cx| {
+                view.input.update(cx, |state, cx| {
+                    let enter = Enter {
+                        secondary: false,
+                        shift: false,
+                    };
+                    state.enter(&enter, window, cx);
+                });
+            });
+            assert_cursors(&mut cx, &view.input, after);
+        }
     }
 
     #[gpui::test]
