@@ -3098,6 +3098,23 @@ pub(super) mod test_fonts {
         f()
     }
 
+    thread_local! {
+        static CAP_HEIGHT: Cell<f32> = const { Cell::new(700.) };
+    }
+
+    /// Runs `f` with fonts that do not state how tall their capitals are.
+    /// A text system keeps the metrics it has read, so `f` makes its own.
+    pub(crate) fn without_cap_height<R>(f: impl FnOnce() -> R) -> R {
+        struct Reset(f32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CAP_HEIGHT.with(|height| height.set(self.0));
+            }
+        }
+        let _reset = Reset(CAP_HEIGHT.with(|height| height.replace(0.)));
+        f()
+    }
+
     struct ShapeRecorderGuard;
 
     impl Drop for ShapeRecorderGuard {
@@ -3147,7 +3164,7 @@ pub(super) mod test_fonts {
                 line_gap: 0.,
                 underline_position: -100.,
                 underline_thickness: 50.,
-                cap_height: 700.,
+                cap_height: CAP_HEIGHT.with(Cell::get),
                 x_height: 500.,
                 bounding_box: Bounds {
                     origin: point(0., -200.),

@@ -1511,9 +1511,10 @@ fn layout_measured_flow(
 
 /// The rounded box behind a code span, relative to the fragment: centered on
 /// the capital-height body of the text, with the descender room shared
-/// between both sides instead of added only below. Takes the background
-/// color out of `highlights`, so the text does not paint it a second time
-/// at the full line height.
+/// between both sides instead of added only below. A font that does not state
+/// its capital height gets a usual one, or the box would cover only the feet
+/// of the letters. Takes the background color out of `highlights`, so the
+/// text does not paint it a second time at the full line height.
 fn code_background(
     shaped_line: &ShapedLine,
     runs: &[TextRun],
@@ -1527,7 +1528,12 @@ fn code_background(
         .iter()
         .map(|run| {
             let font = window.text_system().resolve_font(&run.font);
-            window.text_system().cap_height(font, font_size)
+            let stated = window.text_system().cap_height(font, font_size);
+            if stated > Pixels::ZERO {
+                stated
+            } else {
+                font_size * 0.7
+            }
         })
         .fold(Pixels::ZERO, Pixels::max);
     let vertical_padding = font_size * 0.125 + shaped_line.descent / 2.;
@@ -3874,6 +3880,47 @@ mod tests {
             let layout = layout_flow(&items, &[None], &style, None, window, cx);
             assert_eq!(layout.size.height, window.pixel_snap(px(30.)));
         });
+    }
+
+    #[test]
+    fn inline_code_box_covers_the_letters_of_a_font_without_a_capital_height() {
+        use super::super::inline::test_fonts::{
+            BODY, WideMonoTextSystem, inline_code_layout_highlight, without_cap_height,
+        };
+        use gpui::{Empty, HighlightStyle, TestApp};
+
+        let code_box = || {
+            let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+            let mut window = app.open_window(|_, _| Empty);
+            let style = TextStyle {
+                font_family: BODY.into(),
+                font_size: AbsoluteLength::Pixels(px(20.)),
+                ..Default::default()
+            };
+            let items = vec![MeasureItem::Text {
+                text: "a code z".into(),
+                links: Arc::default(),
+                highlights: Arc::from([(
+                    2..6,
+                    inline_code_layout_highlight(HighlightStyle::default(), None),
+                )]),
+            }];
+            window.update(|_, window, cx| {
+                let layout = layout_flow(&items, &[None], &style, None, window, cx);
+                layout
+                    .fragments
+                    .iter()
+                    .find_map(|fragment| match fragment {
+                        PositionedFragment::Text {
+                            code_background, ..
+                        } => code_background.as_ref().map(|code| code.bounds),
+                        _ => None,
+                    })
+                    .expect("code box")
+            })
+        };
+        // The fixture states 0.7 em, as most fonts do.
+        assert_eq!(without_cap_height(code_box), code_box());
     }
 
     #[test]
