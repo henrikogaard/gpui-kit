@@ -44,6 +44,10 @@ type MarkdownInlineRenderFn = dyn Fn(&MarkdownNode, &InlineRenderContext, &mut W
     + Send
     + Sync;
 
+/// Reads a node to a screen reader, or `None` for its accessible name.
+type MarkdownReadFn =
+    dyn Fn(&MarkdownNode, &MarkdownExtensions, &App) -> Option<SharedString> + Send + Sync;
+
 /// A reusable Markdown extension that parses and renders one custom node.
 pub trait MarkdownPlugin: Send + Sync + 'static {
     /// Whether this plugin produces block-level nodes.
@@ -74,6 +78,26 @@ pub trait MarkdownPlugin: Send + Sync + 'static {
         cx: &mut App,
     ) -> Option<InlineElement> {
         Some(InlineElement::new(self.render(node, window, cx)))
+    }
+
+    /// The text a screen reader reads where the node is drawn, for a node that draws more than
+    /// its [accessible name](MarkdownNode::accessibility_name) says, which `None` reads.
+    ///
+    /// The document around the node is one text to a screen reader, and this is the node's part
+    /// of it. Read Markdown the node draws with [`NestedMarkdown`](super::NestedMarkdown) and
+    /// `extensions`, those of the document, and take the text of its view out of the
+    /// accessibility tree with [`TextView::accessible`](super::TextView::accessible), or it is
+    /// read twice.
+    ///
+    /// While it gives text, this is called for each frame with a screen reader on, so that the
+    /// text can follow what is drawn. Keep what takes time to work out.
+    fn accessible_text(
+        &self,
+        _node: &MarkdownNode,
+        _extensions: &MarkdownExtensions,
+        _cx: &App,
+    ) -> Option<SharedString> {
+        None
     }
 }
 
@@ -263,6 +287,7 @@ pub struct MarkdownExtensions {
     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
     inline_renderers: HashMap<SharedString, Arc<MarkdownInlineRenderFn>>,
     block_surfaces: HashMap<SharedString, Arc<BlockSurfaceRenderFn>>,
+    readers: HashMap<SharedString, Arc<MarkdownReadFn>>,
     revision: u64,
     parser_revision: u64,
 }
@@ -397,16 +422,21 @@ impl MarkdownExtensions {
         let plugin = Arc::new(plugin);
         let name = SharedString::from(plugin.name().to_string());
         let parser = plugin.clone();
+        let reader = plugin.clone();
         let renderer = plugin;
 
+        let mut extensions = self;
+        extensions.readers.insert(
+            name.clone(),
+            Arc::new(move |node, extensions, cx| reader.accessible_text(node, extensions, cx)),
+        );
         if parser.is_block() {
-            let mut extensions = self.block_parser(move |node, cx| parser.parse(node, cx));
+            let mut extensions = extensions.block_parser(move |node, cx| parser.parse(node, cx));
             extensions.push_block_renderer(name, move |node, window, cx| {
                 renderer.render(node, window, cx).into_any_element()
             });
             extensions
         } else {
-            let mut extensions = self;
             extensions
                 .inline_parsers
                 .push(Arc::new(move |node, cx| parser.parse(node, cx)));
@@ -570,6 +600,13 @@ impl MarkdownExtensions {
         self.block_renderers
             .get(node.name())
             .map(|render| render(node, window, cx))
+    }
+
+    /// What the node's plugin reads to a screen reader in place of the node's accessible name.
+    pub(crate) fn accessible_text(&self, node: &MarkdownNode, cx: &App) -> Option<SharedString> {
+        self.readers
+            .get(node.name())
+            .and_then(|read| read(node, self, cx))
     }
 
     fn bump_revision(&mut self) {

@@ -1,3 +1,4 @@
+mod accessible_text;
 #[cfg(test)]
 mod block_surface_tests;
 mod caret;
@@ -23,6 +24,7 @@ mod style;
 mod text_view;
 mod utils;
 
+pub use accessible_text::NestedMarkdown;
 pub use editor_host::CaretAffinity;
 use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window};
 pub use hit_test::SourceHit;

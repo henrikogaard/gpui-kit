@@ -26,6 +26,7 @@ use crate::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
         RangeHighlight, RangeHighlightError, RenderedText, SourceHit, TableActionsFn,
         TaskToggleHandlerFn, TextViewStyle,
+        accessible_text::accessible_text,
         document::ParsedDocument,
         editor_host::CaretAffinity,
         format, hit_test,
@@ -110,6 +111,16 @@ pub(super) struct LineSpan {
     pub(super) line_height: Pixels,
 }
 
+/// The text last built for the accessibility tree.
+struct A11yText {
+    /// The (revision, select-all, scale) it was built for.
+    key: (usize, bool, f32),
+    /// Whether a plugin gave some of it, so it is built again to see if it is the same.
+    asked_plugin: bool,
+    text: String,
+    runs: Option<Rc<A11yTextRuns>>,
+}
+
 /// The state of a TextView.
 pub struct TextViewState {
     entity_id: EntityId,
@@ -172,9 +183,8 @@ pub struct TextViewState {
     multi_click_selection: Option<TextViewMultiClickSelection>,
     selected_text_override: Option<String>,
     select_all: bool,
-    /// The last text runs built for the accessibility tree, with the
-    /// (revision, select-all, scale) they were built for.
-    a11y_text_runs: Option<((usize, bool, f32), Rc<A11yTextRuns>)>,
+    /// The last text built for the accessibility tree.
+    a11y_text: Option<A11yText>,
     pub(super) auto_scroll: AutoScroll,
     pub(super) selection_adapter: TextViewSelectionAdapter,
 
@@ -256,7 +266,7 @@ impl TextViewState {
             multi_click_selection: None,
             selected_text_override: None,
             select_all: false,
-            a11y_text_runs: None,
+            a11y_text: None,
             selectable: false,
             hit_testable: false,
             hover_cursor: None,
@@ -732,7 +742,8 @@ impl TextViewState {
         )
     }
 
-    /// The rendered text as AccessKit text runs, so a screen reader can read the body.
+    /// The text as AccessKit text runs, so a screen reader can read the body, or `None` where
+    /// there is nothing to read.
     ///
     /// The runs follow [`Self::rendered_text`], which tracks the document as its parses land,
     /// so text set or streamed in reaches the tree with the frame that shows it. A select-all
@@ -741,19 +752,39 @@ impl TextViewState {
     ///
     /// The runs are kept until the text, the select-all or the scale changes, so a long
     /// document is not split into characters again on every frame.
-    pub(super) fn accessibility_text_runs(&mut self, scale: f32) -> Option<Rc<A11yTextRuns>> {
+    pub(super) fn accessibility_text_runs(
+        &mut self,
+        scale: f32,
+        cx: &App,
+    ) -> Option<Rc<A11yTextRuns>> {
         let key = (self.committed_revision, self.select_all, scale);
-        if let Some((cached, runs)) = &self.a11y_text_runs
-            && *cached == key
-        {
-            return Some(runs.clone());
-        }
-        let text = self.rendered_text();
-        let text = text.as_str();
-        let selection = self.select_all.then_some((0, text.len()));
-        let runs = Rc::new(A11yTextRuns::capture(text, selection, scale, |_| None)?);
-        self.a11y_text_runs = Some((key, runs.clone()));
-        Some(runs)
+        let kept = self.a11y_text.take().filter(|kept| kept.key == key);
+        let kept = match kept {
+            Some(kept) if !kept.asked_plugin => kept,
+            kept => {
+                let (text, asked_plugin) = accessible_text(
+                    &self.parsed_content.document.blocks,
+                    &self.markdown_extensions,
+                    cx,
+                );
+                match kept {
+                    Some(kept) if kept.text == text => kept,
+                    _ => {
+                        let selection = self.select_all.then_some((0, text.len()));
+                        let runs = (!text.is_empty())
+                            .then(|| A11yTextRuns::capture(&text, selection, scale, |_| None))
+                            .flatten();
+                        A11yText {
+                            key,
+                            asked_plugin,
+                            text,
+                            runs: runs.map(Rc::new),
+                        }
+                    }
+                }
+            }
+        };
+        self.a11y_text.insert(kept).runs.clone()
     }
 
     /// Replace the range highlights, whose ranges index the current rendered text.
@@ -2818,22 +2849,24 @@ mod tests {
         let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown("Hello **world**", cx)));
         cx.run_until_parked();
         let runs = |state: &Entity<TextViewState>, cx: &mut TestAppContext| {
-            state.update(cx, |state, _| state.accessibility_text_runs(1.).unwrap())
+            state.update(cx, |state, cx| {
+                state.accessibility_text_runs(1., cx).unwrap()
+            })
         };
 
         let first = runs(&state, cx);
-        assert_eq!(first.text().trim_end(), "Hello world");
+        assert_eq!(first.text(), "Hello world");
         assert_eq!(first.selection(), None);
         // An unchanged document reuses its runs.
         assert!(Rc::ptr_eq(&first, &runs(&state, cx)));
 
         state.update(cx, |state, cx| state.push_str("\n\n- item", cx));
         cx.run_until_parked();
-        assert_eq!(runs(&state, cx).text().trim_end(), "Hello world\nitem");
+        assert_eq!(runs(&state, cx).text(), "Hello world\n• item");
 
         state.update(cx, |state, cx| state.set_text("Other", cx));
         cx.run_until_parked();
-        assert_eq!(runs(&state, cx).text().trim_end(), "Other");
+        assert_eq!(runs(&state, cx).text(), "Other");
 
         state.update(cx, |state, cx| state.select_all(cx));
         let selected = runs(&state, cx);
