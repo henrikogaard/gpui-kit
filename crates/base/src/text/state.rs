@@ -745,10 +745,9 @@ impl TextViewState {
     /// The text as AccessKit text runs, so a screen reader can read the body, or `None` where
     /// there is nothing to read.
     ///
-    /// The runs follow [`Self::rendered_text`], which tracks the document as its parses land,
-    /// so text set or streamed in reaches the tree with the frame that shows it. A select-all
-    /// is reported as the selection; any other selection is not mapped yet, so the view
-    /// reports none rather than a wrong one.
+    /// The runs follow the parsed document and what its plugins draw, so text set or streamed in
+    /// reaches the tree with the frame that shows it. A select-all is reported as the selection;
+    /// any other selection is not mapped yet, so the view reports none rather than a wrong one.
     ///
     /// The runs are kept until the text, the select-all or the scale changes, so a long
     /// document is not split into characters again on every frame.
