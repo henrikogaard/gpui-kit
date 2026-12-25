@@ -49,11 +49,11 @@ thread_local! {
     static CHOSEN_HERE: RefCell<Option<GlobalElementId>> = const { RefCell::new(None) };
 }
 
-/// An empty element to put in every row of a [`crate::VirtualList`] that has
-/// the focus itself, when the rows are made by somebody else. `chosen` gives
-/// the id of the row with the choice, which becomes the place of the keyboard
-/// while it is drawn. It is not asked while rows are measured, so it can read
-/// the list.
+/// An empty element to put inside every row of a [`crate::VirtualList`] that
+/// has the focus itself, when the rows are made by somebody else. `chosen`
+/// gives the id of the row with the choice, which becomes the place of the
+/// keyboard while it is drawn. It is not asked while rows are measured, so it
+/// can read the list.
 pub fn active_row(chosen: impl Fn(&App) -> Option<ElementId> + 'static) -> impl IntoElement {
     ActiveRow(chosen)
 }
@@ -116,7 +116,12 @@ impl<F: Fn(&App) -> Option<ElementId> + 'static> Element for ActiveRow<F> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(chosen) = CHOSEN_HERE.take() {
+        // GPUI holds the state of a row while it draws what is in it. From
+        // another row this would take the tooltip out of that state.
+        let in_row = |chosen: &GlobalElementId| {
+            window.with_global_id("here".into(), |here, _| here.starts_with(chosen))
+        };
+        if let Some(chosen) = CHOSEN_HERE.take().filter(in_row) {
             let mut row = Interactivity::default();
             follow(&mut row);
             prepaint_for(&chosen, row, bounds, window, cx);
@@ -199,7 +204,7 @@ mod tests {
         AppContext as _, Context, Entity, EntityInputHandler as _, ParentElement as _, Render,
         Styled as _, TestAppContext, VisualTestContext, div, px, size,
     };
-    use std::rc::Rc;
+    use std::{rc::Rc, time::Duration};
 
     fn tree(cx: &mut VisualTestContext) -> serde_json::Value {
         cx.run_until_parked();
@@ -315,6 +320,15 @@ mod tests {
         assert_eq!(name("elsewhere", cx), None);
     }
 
+    struct Tip(usize);
+
+    impl Render for Tip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let ix = self.0;
+            div().size(px(10.)).debug_selector(|| format!("tip-{ix}"))
+        }
+    }
+
     struct Rows {
         chosen: Option<usize>,
         menu: bool,
@@ -337,7 +351,9 @@ mod tests {
                 let rows = range.map(|ix| {
                     let view = view.clone();
                     let chosen_row = move |cx: &App| Some(("row", view.read(cx).chosen?).into());
-                    row(ix, Role::ListBoxOption, chosen).child(active_row(chosen_row))
+                    row(ix, Role::ListBoxOption, chosen)
+                        .tooltip(move |_, cx| cx.new(|_| Tip(ix)).into())
+                        .child(active_row(chosen_row))
                 });
                 rows.collect()
             });
@@ -363,6 +379,35 @@ mod tests {
                 });
                 assert_eq!(place(&tree(cx)), name, "menu {menu}, {chosen:?}");
             }
+        }
+    }
+
+    #[gpui::test]
+    fn the_chosen_row_keeps_its_tooltip(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for reader in [false, true] {
+            let (_, cx) = cx.add_window_view(|_, cx| Rows {
+                chosen: Some(2),
+                menu: false,
+                focus: cx.focus_handle(),
+            });
+            if reader {
+                cx.simulate_accessibility_activation();
+            }
+            let tips = ["tip-1", "tip-2", "tip-3"];
+            let shown = tips.map(|tip| {
+                // To the row from outside the rows.
+                for y in [2010., 20. * tip[4..].parse::<f32>().unwrap() + 10.] {
+                    cx.simulate_mouse_move(gpui::point(px(50.), px(y)), None, Default::default());
+                }
+                cx.executor().advance_clock(Duration::from_millis(900));
+                for _ in 0..2 {
+                    cx.run_until_parked();
+                    cx.update(|window, cx| window.draw(cx).clear(cx));
+                }
+                cx.debug_bounds(tip).is_some()
+            });
+            assert_eq!(shown, [true; 3], "with a screen reader: {reader}");
         }
     }
 }
