@@ -1384,6 +1384,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 }
                 let start = crate::scroll_bounce::scroll_start_pending(event, window, cx);
                 state.update(cx, |state, cx| {
+                    state.clear_active_row(cx);
                     state.begin_scroll(event, cx);
                     state.wheel_taken = None;
                     state.wheel_start = start;
@@ -1406,6 +1407,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     state.wheel_taken = Some(takes);
                     state.wheel_start = false;
                 });
+            }
+        });
+
+        // Like the wheel, a press may move the choice of a list or scroll it.
+        window.on_mouse_event({
+            let state = self.state.clone();
+            move |_: &gpui::MouseDownEvent, phase, _, cx| {
+                if phase.capture() {
+                    state.update(cx, |state, cx| state.clear_active_row(cx));
+                }
             }
         });
 

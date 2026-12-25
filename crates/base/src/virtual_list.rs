@@ -780,8 +780,13 @@ impl Element for VirtualList {
                                 ),
                             };
 
-                            item.layout_as_root(available_space, window, cx);
-                            item.prepaint_at(item_origin, window, cx);
+                            crate::active_row::draw_row(
+                                &mut item,
+                                available_space,
+                                item_origin,
+                                window,
+                                cx,
+                            );
                             layout.items.push(item);
                         }
                     });

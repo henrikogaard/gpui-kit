@@ -4,6 +4,9 @@
 //! assistive technology as one that accepts input. [`A11yDisabledExt`] wraps the
 //! control's root element without adding a layout node, a focus stop or an
 //! accessibility node, and only marks the node it writes disabled.
+//!
+//! The entries of a menu get their root here too, and the chosen one is the
+//! place of the keyboard while the menu has the focus.
 use gpui::{
     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, InteractiveElement,
     Interactivity, IntoElement, LayoutId, Pixels, Window, accesskit,
@@ -15,8 +18,9 @@ pub struct A11yDisabled<E> {
     disabled: bool,
 }
 
-impl<E> A11yDisabled<E> {
-    pub(crate) fn new(inner: E, disabled: bool) -> Self {
+impl<E: Element + InteractiveElement> A11yDisabled<E> {
+    pub(crate) fn new(mut inner: E, disabled: bool) -> Self {
+        crate::active_row::follow_chosen_entry(&mut inner);
         Self { inner, disabled }
     }
 }

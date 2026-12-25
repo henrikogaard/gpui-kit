@@ -617,6 +617,13 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) accessibility: Option<InputAccessibility>,
     /// The multi-line text runs of the last frame, reused while their lines are unchanged.
     pub(super) a11y_text_cache: Option<super::a11y_text::A11yTextCache>,
+    /// See [`Self::set_active_row`].
+    active_row: Option<gpui::accesskit::NodeId>,
+    /// The row the last frame named, where that frame drew the editor, and the
+    /// size of the window and its text.
+    drawn_row: Rc<Cell<Option<gpui::accesskit::NodeId>>>,
+    drawn_at: Option<gpui::GlobalElementId>,
+    drawn_in: Option<(gpui::Size<Pixels>, Pixels)>,
     /// What paints in place of Base's editor scrollbar, when a consumer
     /// supplies its own.
     pub(super) scrollbar_renderer: Option<crate::input::EditorScrollbarRenderer>,
@@ -1181,6 +1188,10 @@ impl<M: InputModeKind> InputBaseState<M> {
             fold_background: None,
             accessibility: None,
             a11y_text_cache: None,
+            active_row: None,
+            drawn_row: Rc::default(),
+            drawn_at: None,
+            drawn_in: None,
             scrollbar_renderer: None,
             diagnostic_popover: None,
             spelling: None,
@@ -1331,6 +1342,45 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Project semantics onto the editor, never onto a second focus owner.
     pub fn set_accessibility(&mut self, accessibility: InputAccessibility) {
         self.accessibility = Some(accessibility);
+    }
+
+    /// Name the row a list has its choice on, for a field that keeps the focus
+    /// while the arrows move that choice. Assistive technology then takes the
+    /// row for the place of the keyboard. The field is the place again as soon
+    /// as somebody types, moves the caret or uses the pointer, or the focus
+    /// leaves it.
+    ///
+    /// `around` is the id of an element around both the field and the list, and
+    /// `row` holds the ids from there to the row, which the next frame has to
+    /// draw. Without such an element the field stays the place. Call it outside
+    /// drawing.
+    pub fn set_active_row(
+        &mut self,
+        around: impl Into<gpui::ElementId>,
+        row: impl IntoIterator<Item = gpui::ElementId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let around = around.into();
+        self.active_row = self.drawn_at.as_ref().and_then(|field| {
+            let end = field.iter().rposition(|id| *id == around)? + 1;
+            let path: Vec<_> = field[..end].iter().cloned().chain(row).collect();
+            crate::active_row::node_at(&path, window)
+        });
+        cx.notify();
+    }
+
+    /// Make the field the place of the keyboard again, for a choice that
+    /// something else than the arrows moved.
+    pub fn clear_active_row(&mut self, cx: &mut Context<Self>) {
+        if self.active_row.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The row the last frame gave assistive technology in place of the field.
+    pub fn active_row(&self) -> Option<gpui::accesskit::NodeId> {
+        self.drawn_row.get()
     }
 
     fn handle_accessibility_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4460,6 +4510,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub fn select_all(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.clear_active_row(cx);
         self.undo_manager.break_transaction_coalescing();
         self.selections.remove_all_but_active();
         self.set_selection(0, self.text.len());
@@ -4924,6 +4975,9 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_mouse_gesture(cx);
+        if !self.focus_handle.is_focused(window) {
+            self.clear_active_row(cx);
+        }
         // An input that is no longer drawn is blurred while the window's
         // focus stays with it: an item scrolled out of a virtual list. It
         // has been revealed already, and must not ask again when it is
@@ -5002,7 +5056,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.replace_text_in_range_silent(Some(range), &new_text, window, cx);
     }
 
+    /// Called by what edits the text or moves the caret, so the field is the
+    /// place of the keyboard again.
     pub(super) fn pause_blink_cursor(&mut self, cx: &mut Context<Self>) {
+        self.clear_active_row(cx);
         self.blink_cursor.update(cx, |cursor, cx| {
             cursor.pause(cx);
         });
@@ -6041,6 +6098,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             return;
         }
         let selection_before = *self.active_selection();
+        self.clear_active_row(cx);
 
         // A change in editability can discard the transaction for a live preedit.
         let opens_transaction =
@@ -6314,6 +6372,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             })
             .then(|| self.text.to_string());
         let text_runs = self.accessibility_text_runs(exposed_text.as_deref(), window);
+        self.drawn_at = Some(window.with_global_id(EDITOR_ELEMENT_ID.into(), |id, _| id.clone()));
+        // A list that got another size may leave the row out.
+        let size = Some((window.viewport_size(), window.rem_size()));
+        if std::mem::replace(&mut self.drawn_in, size) != size {
+            self.active_row = None;
+        }
+        let active_row = self.active_row;
+        let drawn_row = self.drawn_row.clone();
+        drawn_row.set(None);
         if self._pending_update {
             self.mode.update_highlighter::<M>(
                 super::mode::HighlighterUpdate {
@@ -6373,8 +6440,16 @@ impl<M: InputModeKind> InputBaseState<M> {
                         this.aria_expanded(expanded)
                     })
                     .when_some(exposed_text, |this, text| this.aria_value(text))
-                    .when_some(text_runs, |this, runs| {
-                        this.a11y_synthetic_children(move |builder| runs.push(builder))
+                    .when(text_runs.is_some() || active_row.is_some(), |this| {
+                        this.a11y_synthetic_children(move |builder| {
+                            if let Some(row) = active_row {
+                                builder.parent_node().set_active_descendant(row);
+                                drawn_row.set(Some(row));
+                            }
+                            if let Some(runs) = text_runs {
+                                runs.push(builder);
+                            }
+                        })
                     })
                     .on_a11y_action(gpui::AccessibleAction::Focus, {
                         let entity = entity.clone();

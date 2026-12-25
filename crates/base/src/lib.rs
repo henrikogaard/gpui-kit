@@ -17,6 +17,7 @@ mod a11y_cache;
 mod a11y_disabled;
 mod accordion;
 pub mod actions;
+mod active_row;
 mod alert_dialog;
 pub mod animation;
 #[doc(hidden)]
@@ -100,6 +101,7 @@ mod value_mapping;
 mod virtual_list;
 
 pub use accordion::{Accordion, AccordionHeader, AccordionItem, AccordionPanel, AccordionTrigger};
+pub use active_row::active_row;
 pub use alert_dialog::{
     AlertDialog, AlertDialogAction, AlertDialogBackdrop, AlertDialogCancel, AlertDialogClose,
     AlertDialogDescription, AlertDialogPopup, AlertDialogTitle, AlertDialogTrigger,
