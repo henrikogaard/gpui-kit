@@ -251,23 +251,58 @@ mod tests {
     }
 
     impl Render for Page {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let note = Note {
                 field: self.field.clone(),
             };
+            let has_focus = self.text.read(cx).has_focus(window, cx);
             TextView::new(&self.text)
                 .markdown_extensions(MarkdownExtensions::default().plugin(note))
+                .when(has_focus, |text| text.accessible_page("Harbour"))
         }
     }
 
-    /// What is in each node with the role, from the top down.
-    fn runs(role: &str, cx: &mut VisualTestContext) -> Vec<Vec<String>> {
+    fn page(source: &str, cx: &mut TestAppContext) -> gpui::WindowHandle<Page> {
+        cx.update(crate::init);
+        cx.add_window(|window, cx| {
+            let field = cx.new(|cx| {
+                let mut field = InputState::new(window, cx).default_value("Note");
+                field.set_accessibility(InputAccessibility::new(Some(Role::TextInput)));
+                field
+            });
+            Page {
+                text: cx.new(|cx| TextViewState::markdown(source, cx)),
+                field,
+            }
+        })
+    }
+
+    fn tree(cx: &mut VisualTestContext) -> serde_json::Value {
         cx.run_until_parked();
         let tree = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             window.debug_a11y_tree_json().expect("accessibility tree")
         });
-        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        serde_json::from_str(&tree).unwrap()
+    }
+
+    /// The role and name of what is told as the place of the keyboard.
+    fn place(cx: &mut VisualTestContext) -> (String, String) {
+        let tree = tree(cx);
+        let row = tree["active_descendant_focus"].as_str();
+        let id = row.or(tree["gpui_focus"].as_str()).unwrap_or_default();
+        let node = &tree["nodes"][id]["aria"];
+        let part = |key: &str| node[key].as_str().unwrap_or_default().to_owned();
+        (part("role"), part("label"))
+    }
+
+    fn is(role: &str, name: &str) -> (String, String) {
+        (role.to_owned(), name.to_owned())
+    }
+
+    /// What is in each node with the role, from the top down.
+    fn runs(role: &str, cx: &mut VisualTestContext) -> Vec<Vec<String>> {
+        let tree = tree(cx);
         let nodes = tree["nodes"].as_object().unwrap();
         let read = |node: &serde_json::Value| {
             let children = node["children"].as_array().unwrap().iter();
@@ -287,22 +322,13 @@ mod tests {
     /// screen reader never gets past an empty one in the middle of a text.
     #[gpui::test]
     fn a_view_reads_as_one_document(cx: &mut TestAppContext) {
-        cx.update(crate::init);
         let source = "# Harbour\n\n- [x] done\n- [ ] open\n  1. deeper\n\n\
                       ```\nMind the tide.\n\n- first\n- ![Map](map.png)\n```\n\n\
                       | Boat | Berth |\n| --- | --- |\n| Vega | |\n| Lyra | 4 |\n\n\
                       > Quoted.\n\n7. seven\n8. eight\n";
-        let (page, cx) = cx.add_window_view(|window, cx| {
-            let field = cx.new(|cx| {
-                let mut field = InputState::new(window, cx).default_value("Note");
-                field.set_accessibility(InputAccessibility::new(Some(Role::TextInput)));
-                field
-            });
-            Page {
-                text: cx.new(|cx| TextViewState::markdown(source, cx)),
-                field,
-            }
-        });
+        let window = page(source, cx);
+        let page = window.root(cx).unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
         cx.simulate_accessibility_activation();
         let mut lines = vec![
             "Harbour\n",
@@ -340,6 +366,40 @@ mod tests {
         assert!(runs("Document", cx).is_empty());
     }
 
+    /// A view that is read as a part of the text around it is not in the tree itself.
+    #[gpui::test]
+    fn the_focus_in_a_view_inside_is_told_as_in_the_text(cx: &mut TestAppContext) {
+        let source = "```\nMind the tide.\n\n[Map](/map)\n```\n\n[Chart](/chart)";
+        let window = page(source, cx);
+        let text = window
+            .root(cx)
+            .unwrap()
+            .read_with(cx, |page, _| page.text.clone());
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_accessibility_activation();
+        let has_focus = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let text = text.read(cx);
+                let itself = text.focus_handle().is_focused(window);
+                (text.has_focus(window, cx), itself)
+            })
+        };
+        assert_eq!(place(cx), is("", ""));
+        assert_eq!(has_focus(cx), (false, false));
+        cx.simulate_click(
+            gpui::point(gpui::px(20.), gpui::px(10.)),
+            Default::default(),
+        );
+        assert_eq!(place(cx), is("Document", "Harbour"));
+        assert_eq!(has_focus(cx), (true, false));
+        // Tab goes on from the view and not from the top of the text.
+        for (role, name) in [("Link", "Map"), ("TextInput", ""), ("Link", "Chart")] {
+            cx.update(|window, cx| window.focus_next(cx));
+            assert_eq!(place(cx), is(role, name));
+            assert_eq!(has_focus(cx), (false, false));
+        }
+    }
+
     struct Reader {
         text: Entity<TextViewState>,
         focus: FocusHandle,
@@ -373,20 +433,6 @@ mod tests {
             }
         });
         cx.simulate_accessibility_activation();
-        let place = |cx: &mut VisualTestContext| {
-            cx.run_until_parked();
-            let tree = cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                window.debug_a11y_tree_json().expect("accessibility tree")
-            });
-            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
-            let row = tree["active_descendant_focus"].as_str();
-            let id = row.or(tree["gpui_focus"].as_str()).unwrap_or_default();
-            let node = &tree["nodes"][id]["aria"];
-            let part = |key: &str| node[key].as_str().unwrap_or_default().to_owned();
-            (part("role"), part("label"))
-        };
-        let is = |role: &str, name: &str| (role.to_owned(), name.to_owned());
         let set = |named: bool, text: &str, cx: &mut VisualTestContext| {
             page.update(cx, |page, cx| {
                 page.named = named;

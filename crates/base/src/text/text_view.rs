@@ -513,7 +513,8 @@ impl TextView {
     ///
     /// A screen reader is then told that the keyboard is at the text, with this name, and starts
     /// to read there. Of the element around it, it would get the name only. The focus itself
-    /// stays where it is. Leave the name out while the keyboard is elsewhere.
+    /// stays where it is. Leave the name out while the keyboard is elsewhere, which
+    /// [`TextViewState::has_focus`] tells of the text.
     pub fn accessible_page(mut self, name: impl Into<SharedString>) -> Self {
         self.accessible_page = Some(name.into());
         self
@@ -813,6 +814,7 @@ impl TextView {
 
 pub struct TextViewLayoutState {
     state: Entity<TextViewState>,
+    has_document: bool,
     element: AnyElement,
 }
 
@@ -1038,6 +1040,7 @@ impl Element for TextView {
                 state.set_motion(motion.clone());
             }
             state.selectable = self.selectable;
+            state.accessible = self.accessible;
             // Only track reports while a selection handler is attached.
             state.set_selection_reporting(self.selection_change_handler.is_some());
             state.hover_cursor = self.style.mouse_cursor;
@@ -1072,6 +1075,7 @@ impl Element for TextView {
             })
             .flatten();
         let page = self.accessible_page.clone().filter(|_| read);
+        let has_document = text_runs.is_some() || page.is_some();
         // A click in the text gives this view the focus, but its own box has no role.
         let has_focus = focus_handle.is_focused(window);
 
@@ -1101,7 +1105,7 @@ impl Element for TextView {
             // itself and not only the controls inside it. It holds nothing else: AccessKit
             // takes the runs of a field or another view inside a document as text of that
             // document, in the middle of it, and never gets past the empty run of one.
-            .when(text_runs.is_some() || page.is_some(), |this| {
+            .when(has_document, |this| {
                 this.child(
                     div()
                         .id("text")
@@ -1143,7 +1147,12 @@ impl Element for TextView {
             .refine_style(&text_cursor_over_text_only(&self.style))
             .into_any_element();
         let layout_id = el.request_layout(window, cx);
-        (layout_id, TextViewLayoutState { state, element: el })
+        let layout = TextViewLayoutState {
+            state,
+            has_document,
+            element: el,
+        };
+        (layout_id, layout)
     }
 
     fn prepaint(
@@ -1160,6 +1169,28 @@ impl Element for TextView {
         if max_lines_active {
             if let Ok(mut line_spans) = state.read(cx).line_spans.lock() {
                 line_spans.clear();
+            }
+        }
+        if self.accessible {
+            let document = request_layout.has_document.then(|| {
+                window.with_id(("text-view-scroll", state.entity_id()), |window| {
+                    window.with_global_id("text".into(), |id, _| id.clone())
+                })
+            });
+            let state = state.read(cx);
+            state.a11y_document.replace(document);
+            state.focus_inside.borrow_mut().clear();
+        } else if let Some(around) = GlobalState::global(cx).accessible_text_view_state(cx) {
+            // This view gets the focus when its text is clicked, and is not in the tree.
+            let focus_handle = state.read(cx).focus_handle.clone();
+            let around = around.read(cx);
+            around
+                .focus_inside
+                .borrow_mut()
+                .push(focus_handle.downgrade());
+            let document = around.a11y_document.borrow().clone();
+            if let Some(document) = document.filter(|_| focus_handle.is_focused(window)) {
+                crate::active_row::follow_part(&document, &focus_handle, window, cx);
             }
         }
         // Descendants read the view through the state stack during prepaint

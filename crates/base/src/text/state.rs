@@ -2,6 +2,7 @@ use futures::Stream as _;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
 use std::{
+    cell::RefCell,
     ops::{Range, RangeInclusive},
     pin::Pin,
     rc::Rc,
@@ -13,9 +14,9 @@ use std::{
 use web_time::Instant;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, CursorStyle, EntityId, FocusHandle, IntoElement,
-    KeyBinding, ListState, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _,
-    Task, Window, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Bounds, Context, CursorStyle, EntityId, FocusHandle, GlobalElementId,
+    IntoElement, KeyBinding, ListState, ParentElement as _, Pixels, Point, Render, SharedString,
+    Styled as _, Task, WeakFocusHandle, Window, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -185,6 +186,12 @@ pub struct TextViewState {
     select_all: bool,
     /// The last text built for the accessibility tree.
     a11y_text: Option<A11yText>,
+    /// See [`super::TextView::accessible`].
+    pub(crate) accessible: bool,
+    /// The element that text is on in the frame being drawn.
+    pub(super) a11y_document: RefCell<Option<GlobalElementId>>,
+    /// The focus of each view that is read as a part of this one, as drawn last.
+    pub(super) focus_inside: RefCell<Vec<WeakFocusHandle>>,
     pub(super) auto_scroll: AutoScroll,
     pub(super) selection_adapter: TextViewSelectionAdapter,
 
@@ -267,6 +274,9 @@ impl TextViewState {
             selected_text_override: None,
             select_all: false,
             a11y_text: None,
+            accessible: false,
+            a11y_document: RefCell::default(),
+            focus_inside: RefCell::default(),
             selectable: false,
             hit_testable: false,
             hover_cursor: None,
@@ -1073,6 +1083,15 @@ impl TextViewState {
     #[doc(hidden)]
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
+    }
+
+    /// Whether the text has the focus, itself or in a view inside it that is read as a part of
+    /// it, see [`super::TextView::accessible`]. A link or another control in it is not that.
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        window.focused(cx).is_some_and(|focus| {
+            focus == self.focus_handle
+                || (self.focus_inside.borrow().iter()).any(|inside| *inside == focus)
+        })
     }
 
     /// Whether this view has a view-local selection (select-all, multi-click, or override),

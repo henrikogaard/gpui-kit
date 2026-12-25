@@ -7,7 +7,7 @@
 //! [`crate::A11yDisabledExt`]; a field has to name a row outside itself, see
 //! [`crate::input::InputBaseState::set_active_row`].
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
+    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, FocusHandle, GlobalElementId,
     InspectorElementId, InteractiveElement, Interactivity, IntoElement, LayoutId, Pixels, Point,
     Position, Role, Size, StatefulInteractiveElement, Style, Window, accesskit,
 };
@@ -119,8 +119,7 @@ impl<F: Fn(&App) -> Option<ElementId> + 'static> Element for ActiveRow<F> {
         if let Some(chosen) = CHOSEN_HERE.take() {
             let mut row = Interactivity::default();
             follow(&mut row);
-            let ignore = |_: &_, _, _, _: &mut _, _: &mut _| ();
-            row.prepaint(Some(&chosen), None, bounds, bounds.size, window, cx, ignore);
+            prepaint_for(&chosen, row, bounds, window, cx);
         }
     }
 
@@ -135,6 +134,32 @@ impl<F: Fn(&App) -> Option<ElementId> + 'static> Element for ActiveRow<F> {
         _: &mut App,
     ) {
     }
+}
+
+/// Make `element` the place of the keyboard while `focus` has it, for a part of
+/// it that has no node of its own. It has to be drawn already in this frame,
+/// and the part has to follow `focus` too, after this.
+pub(crate) fn follow_part(
+    element: &GlobalElementId,
+    focus: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut part = Interactivity::default();
+    let _ = Row(&mut part).track_focus(focus);
+    prepaint_for(element, part, Bounds::default(), window, cx);
+}
+
+/// Tell GPUI of `element` what it would not take from outside it.
+fn prepaint_for(
+    element: &GlobalElementId,
+    mut told: Interactivity,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ignore = |_: &_, _, _, _: &mut _, _: &mut _| ();
+    told.prepaint(Some(element), None, bounds, bounds.size, window, cx, ignore);
 }
 
 /// The accessibility node of the element at `path` from the root of the
@@ -171,8 +196,8 @@ mod tests {
     use crate::input::{Input, InputAccessibility, InputState};
     use crate::{A11yDisabledExt as _, v_virtual_list};
     use gpui::{
-        AppContext as _, Context, Entity, EntityInputHandler as _, FocusHandle, ParentElement as _,
-        Render, Styled as _, TestAppContext, VisualTestContext, div, px, size,
+        AppContext as _, Context, Entity, EntityInputHandler as _, ParentElement as _, Render,
+        Styled as _, TestAppContext, VisualTestContext, div, px, size,
     };
     use std::rc::Rc;
 
@@ -198,16 +223,17 @@ mod tests {
             .h(px(20.))
     }
 
-    struct Field(Entity<InputState>);
+    struct Field(Entity<InputState>, &'static str);
 
     impl Render for Field {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let rows = (0..3).map(|ix| row(ix, Role::ListBoxOption, None));
-            div()
+            let around = div()
                 .id("around")
                 .size_full()
                 .child(Input::new(&self.0))
-                .child(div().id("rows").children(rows))
+                .child(div().id("rows").children(rows));
+            div().id(self.1).size_full().child(around)
         }
     }
 
@@ -250,7 +276,7 @@ mod tests {
                 field.set_accessibility(InputAccessibility::new(Some(Role::TextInput)));
             });
             window.activate_window();
-            Field(field)
+            Field(field, "here")
         });
         cx.simulate_accessibility_activation();
         tree(cx);
@@ -276,6 +302,15 @@ mod tests {
             }
         }
         assert_eq!(kept, Vec::<&str>::new());
+        // The field and the row are drawn in another place, where the next one is found.
+        assert_eq!(name("around", cx).as_deref(), Some("Row 1"));
+        view.update(cx, |view, cx| {
+            view.1 = "there";
+            cx.notify();
+        });
+        tree(cx);
+        assert_eq!(field.read_with(cx, |field, _| field.active_row()), None);
+        assert_eq!(name("around", cx).as_deref(), Some("Row 1"));
         // The field is not inside such an element.
         assert_eq!(name("elsewhere", cx), None);
     }

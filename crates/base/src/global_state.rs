@@ -104,6 +104,13 @@ impl GlobalState {
         self.text_view_state_stack.borrow().last().cloned()
     }
 
+    /// The view that a screen reader reads the views inside it as a part of.
+    pub(crate) fn accessible_text_view_state(&self, cx: &App) -> Option<Entity<TextViewState>> {
+        let stack = self.text_view_state_stack.borrow();
+        let mut around = stack.iter().rev();
+        around.find(|state| state.read(cx).accessible).cloned()
+    }
+
     pub(crate) fn push_text_view_state(&self, state: Entity<TextViewState>) {
         self.text_view_state_stack.borrow_mut().push(state);
     }

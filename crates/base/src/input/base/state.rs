@@ -6372,12 +6372,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             })
             .then(|| self.text.to_string());
         let text_runs = self.accessibility_text_runs(exposed_text.as_deref(), window);
-        self.drawn_at = Some(window.with_global_id(EDITOR_ELEMENT_ID.into(), |id, _| id.clone()));
-        // A list that got another size may leave the row out.
+        // The row is named by where it is: around a field that is drawn in another place it is
+        // not the same any more, and a list that got another size may leave it out.
+        let at = Some(window.with_global_id(EDITOR_ELEMENT_ID.into(), |id, _| id.clone()));
         let size = Some((window.viewport_size(), window.rem_size()));
-        if std::mem::replace(&mut self.drawn_in, size) != size {
+        if self.drawn_at != at || self.drawn_in != size {
             self.active_row = None;
         }
+        self.drawn_at = at;
+        self.drawn_in = size;
         let active_row = self.active_row;
         let drawn_row = self.drawn_row.clone();
         drawn_row.set(None);
