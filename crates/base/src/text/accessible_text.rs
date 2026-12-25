@@ -186,8 +186,9 @@ mod tests {
         MarkdownParseContext, MarkdownPlugin, TextView, TextViewState, markdown_ast,
     };
     use gpui::{
-        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Role,
-        TestAppContext, VisualTestContext, Window, div,
+        AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+        ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, VisualTestContext, Window, div, prelude::FluentBuilder as _,
     };
 
     /// Draws a code block as a title over a view of its Markdown and a field.
@@ -337,5 +338,82 @@ mod tests {
             page.text.update(cx, |text, cx| text.set_text("", cx));
         });
         assert!(runs("Document", cx).is_empty());
+    }
+
+    struct Reader {
+        text: Entity<TextViewState>,
+        focus: FocusHandle,
+        named: bool,
+    }
+
+    impl Render for Reader {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let text = TextView::new(&self.text);
+            div()
+                .id("reader")
+                .role(Role::Group)
+                .aria_label("Reader")
+                .track_focus(&self.focus)
+                .size_full()
+                .child(text.when(self.named, |text| text.accessible_page("Harbour")))
+        }
+    }
+
+    /// The text of a page is where the keyboard is, while the focus stays around it.
+    #[gpui::test]
+    fn the_text_of_a_page_is_the_place_of_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (page, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            Reader {
+                text: cx.new(|cx| TextViewState::markdown("Mind the tide.\n\n[Map](/map)", cx)),
+                focus,
+                named: false,
+            }
+        });
+        cx.simulate_accessibility_activation();
+        let place = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let tree = cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.debug_a11y_tree_json().expect("accessibility tree")
+            });
+            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+            let row = tree["active_descendant_focus"].as_str();
+            let id = row.or(tree["gpui_focus"].as_str()).unwrap_or_default();
+            let node = &tree["nodes"][id]["aria"];
+            let part = |key: &str| node[key].as_str().unwrap_or_default().to_owned();
+            (part("role"), part("label"))
+        };
+        let is = |role: &str, name: &str| (role.to_owned(), name.to_owned());
+        let set = |named: bool, text: &str, cx: &mut VisualTestContext| {
+            page.update(cx, |page, cx| {
+                page.named = named;
+                page.text.update(cx, |state, cx| state.set_text(text, cx));
+                cx.notify();
+            });
+        };
+        assert_eq!(place(cx), is("Group", "Reader"));
+        set(true, "Mind the tide.\n\n[Map](/map)", cx);
+        assert_eq!(place(cx), is("Document", "Harbour"));
+        cx.update(|window, cx| assert!(page.read(cx).focus.is_focused(window)));
+
+        // The view itself has the focus after a click, with or without a name.
+        cx.simulate_click(
+            gpui::point(gpui::px(20.), gpui::px(10.)),
+            Default::default(),
+        );
+        cx.update(|window, cx| assert!(!page.read(cx).focus.is_focused(window)));
+        assert_eq!(place(cx), is("Document", "Harbour"));
+        set(false, "Mind the tide.\n\n[Map](/map)", cx);
+        assert_eq!(place(cx), is("Document", ""));
+        cx.update(|window, cx| window.focus_next(cx));
+        assert_eq!(place(cx), is("Link", "Map"));
+
+        // An empty page still has its name.
+        page.update_in(cx, |page, window, cx| page.focus.focus(window, cx));
+        set(true, "", cx);
+        assert_eq!(place(cx), is("Document", "Harbour"));
     }
 }

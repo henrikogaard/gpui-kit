@@ -299,6 +299,7 @@ pub struct TextView {
     style: StyleRefinement,
     selectable: bool,
     accessible: bool,
+    accessible_page: Option<SharedString>,
     selection_format: SelectionFormat,
     scrollable: bool,
     max_lines: Option<usize>,
@@ -355,6 +356,7 @@ impl TextView {
             style: StyleRefinement::default(),
             selectable: true,
             accessible: true,
+            accessible_page: None,
             selection_format: SelectionFormat::default(),
             scrollable: false,
             max_lines: None,
@@ -388,6 +390,7 @@ impl TextView {
             state: None,
             selectable: true,
             accessible: true,
+            accessible_page: None,
             selection_format: SelectionFormat::default(),
             scrollable: false,
             max_lines: None,
@@ -421,6 +424,7 @@ impl TextView {
             state: None,
             selectable: true,
             accessible: true,
+            accessible_page: None,
             selection_format: SelectionFormat::default(),
             scrollable: false,
             max_lines: None,
@@ -501,6 +505,17 @@ impl TextView {
     /// text are not affected.
     pub fn accessible(mut self, accessible: bool) -> Self {
         self.accessible = accessible;
+        self
+    }
+
+    /// Name the page that the text is, while an element with a role around the view has the
+    /// focus for it.
+    ///
+    /// A screen reader is then told that the keyboard is at the text, with this name, and starts
+    /// to read there. Of the element around it, it would get the name only. The focus itself
+    /// stays where it is. Leave the name out while the keyboard is elsewhere.
+    pub fn accessible_page(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_page = Some(name.into());
         self
     }
 
@@ -1049,12 +1064,16 @@ impl Element for TextView {
             text_style.line_height_in_pixels(window.rem_size()) * max_lines as f32
         });
 
-        let text_runs = (self.accessible && window.is_a11y_active())
+        let read = self.accessible && window.is_a11y_active();
+        let text_runs = read
             .then(|| {
                 let scale = window.scale_factor();
                 state.update(cx, |state, cx| state.accessibility_text_runs(scale, cx))
             })
             .flatten();
+        let page = self.accessible_page.clone().filter(|_| read);
+        // A click in the text gives this view the focus, but its own box has no role.
+        let has_focus = focus_handle.is_focused(window);
 
         let mut el = div()
             .id(("text-view-scroll", state.entity_id()))
@@ -1082,14 +1101,21 @@ impl Element for TextView {
             // itself and not only the controls inside it. It holds nothing else: AccessKit
             // takes the runs of a field or another view inside a document as text of that
             // document, in the middle of it, and never gets past the empty run of one.
-            .when_some(text_runs, |this, runs| {
+            .when(text_runs.is_some() || page.is_some(), |this| {
                 this.child(
                     div()
                         .id("text")
                         .role(gpui::Role::Document)
                         .absolute()
                         .inset_0()
-                        .a11y_synthetic_children(move |builder| runs.push(builder)),
+                        .when(has_focus, |text| text.track_focus(&focus_handle))
+                        .when_some(page, |text, name| {
+                            text.aria_label(name)
+                                .when(!has_focus, |text| text.aria_active_descendant())
+                        })
+                        .when_some(text_runs, |text, runs| {
+                            text.a11y_synthetic_children(move |builder| runs.push(builder))
+                        }),
                 )
             })
             .map(|this| {
